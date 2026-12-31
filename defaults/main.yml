@@ -1,0 +1,45 @@
+---
+# defaults file for sa_atak
+
+role_dir: "{{ role_path }}"
+
+# Cloud-RF docker wrapper repo for the official TAK server (tak.gov).
+# The wrapper builds TAK server images from a takserver-docker-*.zip
+# release the CONSUMER downloads from https://tak.gov/products/tak-server
+# (free account registration required) and places into the install path.
+tak_template_repository: https://github.com/Cloud-RF/tak-server
+# Current Cloud-RF release (checked 2026-12-31; was 5.5-r58)
+tak_template_version: 5.7-r32
+
+# Consumer-provided release artifact. tak.gov distributes the official
+# takserver-docker zip only after (free) account registration — the role
+# cannot download it; place it into tak_server_install_path before running
+# (the role locates it there via the *-RELEASE-*.zip glob below).
+tak_server_docker_release_local_path: ~/Downloads/takserver-docker-5.6-RELEASE-6.zip
+tak_server_install_path: "/home/{{ ansible_user }}/tak-server"
+
+tak_required_ports:
+  - 5432
+  - 8089
+  - 8443
+  - 8444
+  - 8446
+  - 9000
+  - 9001
+
+
+mem_kb: 4000000
+admin_user: admin
+
+cert_country: GB
+cert_state: Warwickshire
+cert_city: Coventry
+cert_orgunit: TAK
+
+tak_volume: tak-server_db_data
+release_glob: "*-RELEASE-*.zip"
+
+admin_password: "WolnoscKochamIRozumiem26_"
+pg_password: "devroot"
+
+docker_compose_cmd: "docker compose"

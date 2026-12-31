@@ -1,0 +1,21 @@
+box-example/roles
+*.retry
+tempfile
+local*.sh
+.idea
+__pycache__/
+**/*/__pycache__
+*.pyc
+.venv
+.cache
+.aid*
+.ansible
+.agents/
+.codegraph/
+.commandcode/
+auto-patch.sh
+# role fetch task drops the admin p12 into the playbook cwd (molecule scenario dir)
+molecule/*/admin.p12
+# role runtime output — generated PKI (keys/keystores), never role source
+tmp/
+.python-version

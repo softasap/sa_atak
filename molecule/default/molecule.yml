@@ -1,0 +1,86 @@
+# respect historical role name with dash
+role_name_check: 1
+driver:
+  name: vagrant
+  provider:
+    # libvirt (KVM/QEMU) is the default provider. Any other vagrant-supported
+    # provider (virtualbox, parallels, vmware_desktop, ...) can be used here.
+    name: libvirt
+  # Run vagrant up with --provision.
+  # Defaults to --no-provision)
+  provision: false
+  # vagrant-cachier configuration
+  # Defaults to 'machine'
+  # Any value different from 'machine' or 'box' will disable it
+  cachier: machine
+  # If set to false, set VAGRANT_NO_PARALLEL to '1'
+  # Defaults to true - but that can cause issues with multiple machines
+  parallel: false
+  default_box: 'cloud-image/ubuntu-24.04'
+# TAK server is a JVM payload: the role pins the container JVM heap at
+# mem_kb (4GB default). 8192MB per platform is documented per-platform
+# tuning for heavy roles (sa-bamboo/sa-mongo precedent); the legacy
+# VirtualBox scenario used the same 8192.
+# No alpine platform: the role is apt/dpkg-only (dpkg --print-architecture,
+# p7zip-full) and deploys a docker compose stack — alpine is unsupported
+# by the role itself (meta lists Debian family only).
+platforms:
+  - name: ubuntu2404
+    box: cloud-image/ubuntu-24.04
+    memory: 8192
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+  - name: debian13
+    box: debian/trixie64
+    memory: 8192
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+
+provisioner:
+  name: ansible
+  log: true
+  scenario:
+    name: default
+  inventory:
+    host_vars:
+      ubuntu2404:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+      debian13:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+  config_options:
+    defaults:
+      allow_world_readable_tmpfiles: true
+      callback_whitelist: profile_roles,profile_tasks,timer
+      # https://github.com/ansible/ansible/issues/40208
+      # https://github.com/ansible-community/molecule/issues/249
+      # https://github.com/ansible-community/molecule/issues/2626
+      ansible_python_interpreter: /usr/bin/python3
+
+verifier:
+  name: ansible
+
+scenario:
+  name: default
+  # The role is imperative by design (docker compose up --force-recreate,
+  # container-side cert/user management commands): a re-run always reports
+  # changed, so the idempotence action is deliberately absent (the legacy
+  # docker scenario carried the same exclusion). Correctness is proven by
+  # converge + verify (config render, cert pipeline, container state,
+  # restart survival).
+  test_sequence:
+    - cleanup
+    - destroy
+    - syntax
+    - create
+    - prepare
+    - converge
+    - side_effect
+    - verify
+    - cleanup
+    - destroy

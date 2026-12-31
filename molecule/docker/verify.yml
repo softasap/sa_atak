@@ -1,0 +1,177 @@
+---
+# Docker-scenario verification — same assertions as the default scenario
+# (config render, cert pipeline, compose state, restart survival); no
+# systemd-dependent service checks. The 8443 full-stack marker still only
+# runs with a real tak.gov release.
+- name: Verify role under test (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    tak_release_zip_source: "{{ lookup('env', 'MOLECULE_TAK_RELEASE') }}"
+    has_real_release: "{{ tak_release_zip_source | length > 0 }}"
+    # docker-exec connection user is root in the molecule container
+    tak_server_install_path: /root/tak-server
+
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Resolve the TAK-facing IP the same way the role does
+      ansible.builtin.command:
+        cmd: ip route get 1.1.1.1
+      register: verify_route
+      changed_when: false
+
+    - name: Verify | Extract TAK IP
+      # capture-group regex_search returns a list on ansible-core >= 2.10
+      ansible.builtin.set_fact:
+        verify_tak_ip: "{{ verify_route.stdout | regex_search('src ([0-9.]+)', '\\1') | first }}"
+
+    - name: Verify | Docker engine is installed
+      ansible.builtin.command:
+        cmd: docker --version
+      changed_when: false
+
+    - name: Verify | Docker compose v2 is available
+      ansible.builtin.command:
+        cmd: docker compose version
+      changed_when: false
+
+    - name: Verify | lazydocker binary is installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/lazydocker
+      register: lazydocker_bin
+
+    - name: Verify | Assert lazydocker is present and executable
+      ansible.builtin.assert:
+        that:
+          - lazydocker_bin.stat.exists
+          - lazydocker_bin.stat.executable
+        fail_msg: "lazydocker is not installed at /usr/local/bin/lazydocker"
+
+    - name: Verify | Read patched CoreConfig.xml
+      ansible.builtin.slurp:
+        src: "{{ tak_server_install_path }}/tak/CoreConfig.xml"
+      register: core_config
+
+    - name: Verify | Assert CoreConfig.xml carries the role's patches
+      ansible.builtin.assert:
+        that:
+          - (core_config.content | b64decode) is search('password="' ~ pg_password ~ '"')
+          - (core_config.content | b64decode) is not search('HOSTIP')
+          - (core_config.content | b64decode) is search(verify_tak_ip ~ '\.jks')
+        fail_msg: "CoreConfig.xml was not patched with pg_password / TAK IP / keystore name"
+      vars:
+        pg_password: devroot
+
+    - name: Verify | Read patched setenv.sh
+      ansible.builtin.slurp:
+        src: "{{ tak_server_install_path }}/tak/setenv.sh"
+      register: setenv_sh
+
+    - name: Verify | Assert setenv.sh JVM memory patch applied
+      ansible.builtin.assert:
+        that:
+          - (setenv_sh.content | b64decode) is search('JAVA_OPTS="' ~ mem_kb ~ '"')
+          - (setenv_sh.content | b64decode) is not search('`awk')
+        fail_msg: "setenv.sh JVM memory allocation was not patched"
+      vars:
+        mem_kb: 4000000
+
+    - name: Verify | Read compose env file
+      ansible.builtin.slurp:
+        src: "{{ tak_server_install_path }}/.env"
+      register: compose_env
+
+    - name: Verify | Assert cert metadata env file rendered
+      ansible.builtin.assert:
+        that:
+          - (compose_env.content | b64decode) is search('COUNTRY=GB')
+          - (compose_env.content | b64decode) is search('ORGANIZATIONAL_UNIT=TAK')
+        fail_msg: ".env cert metadata not rendered as expected"
+
+    - name: Verify | Read patched cert-metadata.sh
+      ansible.builtin.slurp:
+        src: "{{ tak_server_install_path }}/tak/certs/cert-metadata.sh"
+      register: cert_metadata
+
+    - name: Verify | Assert cert-metadata.sh country patched
+      ansible.builtin.assert:
+        that:
+          - (cert_metadata.content | b64decode) is search('COUNTRY=GB')
+          - (cert_metadata.content | b64decode) is not search('COUNTRY=US')
+        fail_msg: "cert-metadata.sh country was not patched"
+
+    - name: Verify | List generated certs
+      ansible.builtin.find:
+        paths: "{{ tak_server_install_path }}/tak/certs/files"
+        patterns: "*.pem"
+      register: generated_certs
+
+    - name: Verify | Assert root CA and admin cert exist
+      ansible.builtin.assert:
+        that:
+          - generated_certs.matched >= 2
+        fail_msg: "expected at least ca.pem and admin.pem in certs/files"
+
+    - name: Verify | Assert fetched cert artifacts exist
+      ansible.builtin.stat:
+        path: "{{ tak_server_install_path }}/tak/certs/files/{{ item }}"
+      loop:
+        - ca.pem
+        - "admin.pem"
+        - "admin.p12"
+        - "{{ verify_tak_ip }}.pem"
+        - "{{ verify_tak_ip }}.p12"
+      register: cert_artifacts
+
+    - name: Verify | Assert every cert artifact exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "missing cert artifact {{ item.item }}"
+      loop: "{{ cert_artifacts.results }}"
+
+    - name: Verify | Compose stack is running
+      ansible.builtin.command:
+        cmd: docker compose --file docker-compose.yml ps --services --filter status=running
+        chdir: "{{ tak_server_install_path }}"
+      register: compose_running
+      changed_when: false
+
+    - name: Verify | Assert tak and db services are running
+      ansible.builtin.assert:
+        that:
+          - "'tak' in compose_running.stdout_lines"
+          - "'db' in compose_running.stdout_lines"
+        fail_msg: "compose services not running: {{ compose_running.stdout_lines }}"
+
+    - name: Verify | Restart the stack and wait for it to come back
+      ansible.builtin.command:
+        cmd: docker compose --file docker-compose.yml restart
+        chdir: "{{ tak_server_install_path }}"
+
+    - name: Verify | Assert stack survives a restart
+      ansible.builtin.command:
+        cmd: docker compose --file docker-compose.yml ps --services --filter status=running
+        chdir: "{{ tak_server_install_path }}"
+      register: compose_after_restart
+      retries: 12
+      delay: 5
+      until:
+        - "'tak' in compose_after_restart.stdout_lines"
+        - "'db' in compose_after_restart.stdout_lines"
+      changed_when: false
+
+    - name: Verify | TAK web/API endpoint on 8443 responds
+      ansible.builtin.uri:
+        url: "https://{{ verify_tak_ip }}:8443/"
+        validate_certs: false
+        status_code: [200, 302, 401]
+      register: tak_endpoint
+      retries: 6
+      delay: 10
+      until: tak_endpoint.status in [200, 302, 401]
+      when: has_real_release

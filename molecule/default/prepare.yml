@@ -1,0 +1,285 @@
+---
+# Prepare: docker runtime + TAK release payload placement.
+#
+# GATED PAYLOAD: the official takserver-docker-*.zip is distributed by
+# tak.gov (https://tak.gov/products/tak-server) behind free account
+# registration. No public mirror of the zip exists — the Cloud-RF/tak-server
+# repo is only the docker build WRAPPER (its GitHub release assets are
+# empty; compose builds images from the zip's tak/ payload).
+#
+# Two modes:
+#   1. MOLECULE_TAK_RELEASE=/path/to/takserver-docker-*.zip (a CONTROLLER
+#      path) — production parity: clone Cloud-RF/tak-server at
+#      tak_template_version into the install path (the repo provides
+#      docker-compose.yml, docker-compose.arm.yml, docker/ build context
+#      and CoreConfig.xml — exactly what the production consumer flow
+#      provides) and copy the real release zip in. The full TAK stack
+#      builds, starts and lights up 8443.
+#   2. default (env var unset) — stub harness: render the same
+#      repo-provided files (compose + CoreConfig) and synthesize a stub
+#      release zip whose tak/ payload provides working cert/user/schema
+#      stubs, so EVERY role task (extract, patch, compose up, cert
+#      generation, admin user, schema upgrade, p12 fetch) executes
+#      end-to-end without the gated artifact. Proves the role's
+#      orchestration; NOT the TAK payload itself.
+- name: Prepare
+  hosts: all
+  vars:
+    tak_release_zip_source: "{{ lookup('env', 'MOLECULE_TAK_RELEASE') }}"
+    tak_template_repository: https://github.com/Cloud-RF/tak-server
+    tak_template_version: 5.7-r32
+    tak_server_install_path: "/home/{{ ansible_user }}/tak-server"
+    # distro-tracked docker runtime (engine + compose v2 plugin)
+    # NOTE: the compose v2 package is named docker-compose-v2 on Ubuntu,
+    # plain docker-compose on Debian trixie (2.26.x, the Go v2)
+    docker_runtime_packages:
+      ubuntu:
+        - docker.io
+        - docker-compose-v2
+      debian:
+        - docker.io
+        - docker-compose
+
+  tasks:
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+
+    - name: Install docker runtime and build tools
+      ansible.builtin.apt:
+        name: "{{ docker_runtime_packages[ansible_distribution | lower] + ['git', 'zip'] }}"
+        state: present
+      become: true
+      retries: 3
+      delay: 30
+      register: docker_install
+      until: docker_install is not failed
+
+    - name: Start docker daemon
+      ansible.builtin.systemd:
+        name: docker
+        state: started
+        enabled: true
+      become: true
+
+    - name: Wait until docker engine answers
+      ansible.builtin.command:
+        cmd: docker info
+      become: true
+      register: docker_info
+      until: docker_info.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+
+    - name: Allow the connection user to drive docker without sudo
+      ansible.builtin.user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: true
+      become: true
+      when: ansible_user != 'root'
+
+    - name: Pick up docker group membership on the current connection
+      ansible.builtin.meta: reset_connection
+
+    - name: Verify docker compose v2 is available
+      ansible.builtin.command:
+        cmd: docker compose version
+      register: compose_version
+      changed_when: false
+
+    - name: Display docker compose version
+      ansible.builtin.debug:
+        var: compose_version.stdout
+
+    # ---------- real (tak.gov) release branch ----------
+    - name: Real release | create install path
+      ansible.builtin.file:
+        path: "{{ tak_server_install_path }}"
+        state: directory
+        mode: '0755'
+      when: tak_release_zip_source | length > 0
+
+    - name: Real release | clone the Cloud-RF docker wrapper repo
+      # The wrapper repo provides docker-compose.yml, docker-compose.arm.yml,
+      # docker/ (build context) and CoreConfig.xml at its root — the role
+      # composes/packs from these; only tak/ comes from the release zip.
+      ansible.builtin.git:
+        repo: "{{ tak_template_repository }}"
+        version: "{{ tak_template_version }}"
+        dest: "{{ tak_server_install_path }}"
+      when: tak_release_zip_source | length > 0
+
+    - name: Real release | copy the tak.gov release zip into the install path
+      ansible.builtin.copy:
+        src: "{{ tak_release_zip_source }}"
+        dest: "{{ tak_server_install_path }}/"
+        mode: '0644'
+      when: tak_release_zip_source | length > 0
+
+    # ---------- stub harness branch ----------
+    - name: Stub harness | create install path
+      ansible.builtin.file:
+        path: "{{ tak_server_install_path }}"
+        state: directory
+        mode: '0755'
+      when: tak_release_zip_source | length == 0
+
+    - name: Stub harness | render repo-style docker-compose.yml
+      # Mirrors the compose services/mounts/ports of the Cloud-RF wrapper,
+      # with trivial images instead of the gated TAK image build.
+      ansible.builtin.copy:
+        dest: "{{ item }}"
+        mode: '0644'
+        content: |
+          services:
+            db:
+              image: debian:bookworm-slim
+              command: sleep infinity
+              volumes:
+                - "db_data:/var/lib/postgresql/data"
+              restart: unless-stopped
+            tak:
+              image: debian:bookworm-slim
+              # stub payload container: persistent sleep replaces the real
+              # TAK JVM entrypoint (bookworm-slim's default bash CMD exits
+              # immediately and the container would restart-loop)
+              command: sleep infinity
+              working_dir: /opt/tak
+              environment:
+                PATH: /opt/tak/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+              volumes:
+                - "./tak:/opt/tak:z"
+              ports:
+                - "8443:8443"
+                - "8444:8444"
+                - "8446:8446"
+                - "8089:8089"
+                - "9000:9000"
+                - "9001:9001"
+              depends_on:
+                - db
+              restart: unless-stopped
+          volumes:
+            db_data:
+      loop:
+        - "{{ tak_server_install_path }}/docker-compose.yml"
+        - "{{ tak_server_install_path }}/docker-compose.arm.yml"
+      when: tak_release_zip_source | length == 0
+
+    - name: Stub harness | render repo-style CoreConfig.xml
+      # Carries the exact markers the role patches (password="...", HOSTIP,
+      # takserver.jks) — same patch surface as the real wrapper config.
+      ansible.builtin.copy:
+        dest: "{{ tak_server_install_path }}/CoreConfig.xml"
+        mode: '0644'
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!-- molecule stub: minimal config with the wrapper's patch markers -->
+          <config>
+            <administration>
+              <password>CHANGE_ME</password>
+            </administration>
+            <database>
+              <host>HOSTIP</host>
+              <password password="CHANGE_ME"/>
+            </database>
+            <security>
+              <keystore>HOSTIP: takserver.jks</keystore>
+            </security>
+          </config>
+      when: tak_release_zip_source | length == 0
+
+    - name: Stub harness | build stub release payload tree
+      ansible.builtin.file:
+        path: "/tmp/tak-stub-build/takserver-docker-5.7-RELEASE-stub/tak/{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - certs/files
+        - utils
+        - db-utils
+        - bin
+        - logs
+      when: tak_release_zip_source | length == 0
+
+    - name: Stub harness | render payload scripts
+      ansible.builtin.copy:
+        dest: "/tmp/tak-stub-build/takserver-docker-5.7-RELEASE-stub/tak/{{ item.path }}"
+        mode: "{{ item.mode }}"
+        content: "{{ item.content }}"
+      loop:
+        - path: setenv.sh
+          mode: '0755'
+          content: |
+            #!/bin/sh
+            # molecule stub setenv: carries the wrapper's MemTotal awk marker
+            JAVA_OPTS="`awk '/MemTotal/ {print $2}' /proc/meminfo`"
+        - path: certs/cert-metadata.sh
+          mode: '0755'
+          content: |
+            #!/bin/sh
+            # molecule stub cert metadata (real script asks for these values)
+            COUNTRY=US
+            STATE=State
+            CITY=City
+            ORGANIZATIONAL_UNIT=OrgUnit
+        - path: certs/makeRootCa.sh
+          mode: '0755'
+          content: |
+            #!/bin/sh
+            # molecule stub: fabricates the root CA marker set
+            mkdir -p files
+            printf 'stub root ca\n' > files/ca.pem
+            printf 'stub root ca key\n' > files/ca.key
+            printf 'stub crl\n' > files/ca.crl
+        - path: certs/makeCert.sh
+          mode: '0755'
+          content: |
+            #!/bin/sh
+            # molecule stub: fabricates cert files ($1=type $2=name)
+            type="$1"; name="$2"
+            mkdir -p files
+            for ext in pem csr key p12; do
+              printf "stub %s cert for %s\n" "$type" "$name" > "files/${name}.${ext}"
+            done
+        - path: utils/UserManager.jar
+          mode: '0755'
+          content: |
+            #!/bin/sh
+            # molecule stub "jar": emulates UserManager usermod/certmod
+            echo "usermanager stub: $*"
+            exit 0
+        - path: db-utils/SchemaManager.jar
+          mode: '0755'
+          content: |
+            #!/bin/sh
+            # molecule stub "jar": emulates SchemaManager upgrade
+            echo "schemamanager stub: $*"
+            exit 0
+        - path: bin/java
+          mode: '0755'
+          content: |
+            #!/bin/sh
+            # molecule stub java: "jars" are plain shell scripts — exec them
+            if [ "$1" = "-jar" ]; then
+              jar="$2"; shift 2
+              exec "$jar" "$@"
+            fi
+            exec "$@"
+      when: tak_release_zip_source | length == 0
+
+    - name: Stub harness | pack the stub release zip into the install path
+      # Name matches the role's *-RELEASE-*.zip glob.
+      ansible.builtin.command:
+        cmd: zip -r "{{ tak_server_install_path }}/takserver-docker-5.7-RELEASE-stub.zip" takserver-docker-5.7-RELEASE-stub
+        chdir: /tmp/tak-stub-build
+        creates: "{{ tak_server_install_path }}/takserver-docker-5.7-RELEASE-stub.zip"
+      when: tak_release_zip_source | length == 0

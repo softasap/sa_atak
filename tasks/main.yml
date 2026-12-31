@@ -1,0 +1,338 @@
+---
+# TAK Server (dockerized, Cloud-RF wrapper) — faithful port of the legacy
+# flow: clone-free consumer layout (install_path holds the Cloud-RF repo
+# content: docker-compose.yml, docker/, CoreConfig.xml), the tak.gov
+# takserver-docker-*.zip supplies the tak/ payload directory.
+# FQCN + CONVENTIONS naming pass; logic deliberately unchanged.
+
+- name: PACKAGES | Ensure git is installed
+  ansible.builtin.package:
+    name: git
+    state: present
+  become: true
+
+- name: PACKAGES | Ensure net-tools is installed
+  ansible.builtin.package:
+    name: net-tools
+    state: present
+  become: true
+
+- name: PACKAGES | Ensure unzip or 7z exists
+  ansible.builtin.package:
+    name:
+      - unzip
+      - p7zip-full
+    state: present
+  become: true
+
+
+# - name: TAK | Clone tak-server repository with tag 5.5-r58
+#   ansible.builtin.git:
+#     repo: https://github.com/Cloud-RF/tak-server.git
+#     dest: "{{ tak_server_install_path }}"
+#     version: 5.5-r58
+#     force: yes
+
+# - name: TAK | Ensure the remote directory exists
+#   ansible.builtin.file:
+#     path: "{{ tak_server_install_path }}"
+#     state: directory
+#     mode: '0755'
+
+# - name: TAK | Copy the release file from local to remote
+#   ansible.builtin.copy:
+#     src: "{{ tak_server_docker_release_local_path }}"
+#     dest: "{{ tak_server_install_path }}"
+#     mode: '0644'
+
+# - name: TAK | Add healthcheck to tak container
+#   ansible.builtin.blockinfile:
+#     path: "{{ tak_server_install_path }}/docker-compose.yml"
+#     marker: "    # {mark} ANSIBLE TAK HEALTHCHECK"
+#     insertafter: '      dockerfile: ./docker/amd64/Dockerfile.takserver'
+#     block: |
+#           healthcheck:
+#             test: ["CMD", "java", "-jar", "/opt/tak/utils/UserManager.jar", "list"]
+#             interval: 30s
+#             timeout: 10s
+#             retries: 5
+
+# - name: TAK | Add healthcheck to tak db container
+#   ansible.builtin.blockinfile:
+#     path: "{{ tak_server_install_path }}/docker-compose.yml"
+#     marker: "# {mark} ANSIBLE DB HEALTHCHECK"
+#     insertafter: '      dockerfile: ./docker/amd64/Dockerfile.takserver-db'
+#     block: |
+#           healthcheck:
+#               test: [ "CMD-SHELL", "pg_isready -d postgres" ]
+#               interval: 30s
+#               timeout: 10s
+#               retries: 5
+
+- name: PACKAGES | Install lazydocker
+  become: true
+  block:
+    - name: PACKAGES | Download lazydocker archive
+      ansible.builtin.get_url:
+        url: https://github.com/jesseduffield/lazydocker/releases/download/v0.25.2/lazydocker_0.25.2_Linux_x86.tar.gz
+        dest: /tmp/lazydocker.tar.gz
+        mode: '0644'
+
+    - name: PACKAGES | Extract lazydocker archive
+      ansible.builtin.unarchive:
+        src: /tmp/lazydocker.tar.gz
+        dest: /tmp
+        remote_src: true
+        creates: /tmp/lazydocker
+
+    - name: PACKAGES | Install lazydocker binary to /usr/local/bin
+      ansible.builtin.copy:
+        src: /tmp/lazydocker
+        dest: /usr/local/bin/lazydocker
+        mode: '0755'
+        owner: root
+        group: root
+        remote_src: true
+
+- name: TAK | Detect architecture
+  ansible.builtin.command:
+    cmd: dpkg --print-architecture
+  register: arch
+  changed_when: false
+
+- name: TAK | Select docker-compose file
+  ansible.builtin.set_fact:
+    docker_compose_file: >-
+      {{ 'docker-compose.arm.yml'
+        if arch.stdout == 'arm64'
+        else 'docker-compose.yml' }}
+
+- name: TAK | Remove previous installation
+  block:
+    - name: TAK | Stop previous compose stack
+      ansible.builtin.command:
+        cmd: docker compose down -v
+        chdir: "{{ tak_server_install_path }}"
+      failed_when: false
+      changed_when: true
+
+    - name: TAK | Remove previous database volume
+      ansible.builtin.command:
+        cmd: docker volume rm --force {{ tak_volume }}
+        chdir: "{{ tak_server_install_path }}"
+      failed_when: false
+      changed_when: true
+
+    - name: TAK | Remove previous tak payload directory
+      ansible.builtin.file:
+        path: "{{ tak_server_install_path }}/tak"
+        state: absent
+      become: true
+
+    - name: TAK | Remove previous extraction staging directory
+      ansible.builtin.file:
+        path: /tmp/takserver
+        state: absent
+
+- name: TAK | Check required ports are free
+  ansible.builtin.command:
+    cmd: "ss -H -lnt '( sport = :{{ item }} )'"
+  register: port_check
+  failed_when: port_check.stdout | length > 0
+  loop: "{{ tak_required_ports }}"
+  changed_when: false
+
+- name: TAK | Locate TAK release zip
+  ansible.builtin.find:
+    patterns: "{{ release_glob }}"
+    paths: "{{ tak_server_install_path }}"
+  register: release_zip
+  failed_when: release_zip.matched == 0
+
+- name: TAK | Set release name
+  ansible.builtin.set_fact:
+    release_file: "{{ release_zip.files[0].path }}"
+    release_name: "{{ release_zip.files[0].path | basename | regex_replace('\\.zip$', '') }}"
+
+  #   - name: TAK | Verify SHA1 checksum
+  #     ansible.builtin.command: sha1sum -c tak-sha1checksum.txt --ignore-missing
+  #     changed_when: false
+
+  #   - name: TAK | Verify MD5 checksum
+  #     ansible.builtin.command: md5sum -c tak-md5checksum.txt --ignore-missing
+  #     changed_when: false
+
+- name: TAK | Create release staging directory
+  ansible.builtin.file:
+    path: /tmp/takserver
+    state: directory
+    mode: '0755'
+
+- name: TAK | Extract release
+  ansible.builtin.unarchive:
+    src: "{{ release_file }}"
+    dest: /tmp/takserver
+    remote_src: true
+  args:
+    creates: "/tmp/takserver/{{ release_name }}/tak/"
+
+- name: TAK | Check if TAK directory already exists
+  ansible.builtin.stat:
+    path: "{{ tak_server_install_path }}/{{ release_name }}/tak"
+  register: tak_dir
+
+- name: TAK | Copy TAK directory into project
+  ansible.builtin.copy:
+    src: /tmp/takserver/{{ release_name }}/tak/
+    dest: "{{ tak_server_install_path }}/tak/"
+    remote_src: true
+    mode: preserve
+  when: not tak_dir.stat.exists
+
+- name: TAK | Copy CoreConfig.xml
+  ansible.builtin.copy:
+    src: "{{ tak_server_install_path }}/CoreConfig.xml"
+    dest: "{{ tak_server_install_path }}/tak/CoreConfig.xml"
+    remote_src: true
+    mode: preserve
+
+- name: TAK | Detect default interface
+  ansible.builtin.command:
+    cmd: ip route get 1.1.1.1
+  register: route
+  changed_when: false
+
+- name: TAK | Extract IP address
+  # regex_search with a capture group returns a LIST on ansible-core >= 2.10
+  # (legacy role was written against the 2.9 string behavior) — take first
+  ansible.builtin.set_fact:
+    tak_ip: "{{ route.stdout | regex_search('src ([0-9.]+)', '\\1') | first }}"
+
+- name: TAK | Patch CoreConfig.xml
+  ansible.builtin.replace:
+    path: "{{ tak_server_install_path }}/tak/CoreConfig.xml"
+    regexp: "{{ item.regexp }}"
+    replace: "{{ item.replace }}"
+  loop:
+    - regexp: 'password=".*"'
+      replace: 'password="{{ pg_password }}"'
+    - regexp: 'HOSTIP'
+      replace: '{{ tak_ip }}'
+    - regexp: 'takserver.jks'
+      replace: '{{ tak_ip }}.jks'
+
+- name: TAK | Fix JVM memory allocation
+  ansible.builtin.replace:
+    path: "{{ tak_server_install_path }}/tak/setenv.sh"
+    regexp: '`awk.*MemTotal.*`'
+    replace: "{{ mem_kb }}"
+
+- name: TAK | Write docker-compose env file
+  ansible.builtin.copy:
+    dest: "{{ tak_server_install_path }}/.env"
+    mode: '0644'
+    content: |
+      COUNTRY={{ cert_country }}
+      STATE={{ cert_state }}
+      CITY={{ cert_city }}
+      ORGANIZATIONAL_UNIT={{ cert_orgunit }}
+
+- name: TAK | Patch cert metadata
+  ansible.builtin.replace:
+    path: "{{ tak_server_install_path }}/tak/certs/cert-metadata.sh"
+    regexp: 'COUNTRY=US'
+    replace: 'COUNTRY={{ cert_country }}'
+
+- name: TAK | Start TAK containers
+  ansible.builtin.command:
+    cmd: >
+      {{ docker_compose_cmd }}
+      --file {{ docker_compose_file }}
+      up -d --force-recreate
+    chdir: "{{ tak_server_install_path }}"
+  changed_when: true
+
+
+- name: TAK | Generate root CA
+  ansible.builtin.command:
+    cmd: >
+      {{ docker_compose_cmd }} exec tak
+      bash -c "cd /opt/tak/certs && ./makeRootCa.sh --ca-name CRFtakserver"
+    chdir: "{{ tak_server_install_path }}"
+  register: ca
+  retries: 30
+  delay: 10
+  until: ca.rc == 0
+  changed_when: true
+
+
+- name: TAK | Generate server cert
+  ansible.builtin.command:
+    cmd: >
+      {{ docker_compose_cmd }} exec tak
+      bash -c "cd /opt/tak/certs && ./makeCert.sh server {{ tak_ip }}"
+    chdir: "{{ tak_server_install_path }}"
+  changed_when: true
+
+
+- name: TAK | Generate admin cert
+  ansible.builtin.command:
+    cmd: >
+      {{ docker_compose_cmd }} exec tak
+      bash -c "cd /opt/tak/certs && ./makeCert.sh client {{ admin_user }}"
+    chdir: "{{ tak_server_install_path }}"
+  changed_when: true
+
+
+- name: TAK | Fix cert ownership
+  ansible.builtin.command:
+    cmd: >
+      {{ docker_compose_cmd }} exec tak
+      bash -c "chown -R 1000:1000 /opt/tak/certs"
+    chdir: "{{ tak_server_install_path }}"
+  changed_when: true
+
+- name: TAK | Create admin user
+  ansible.builtin.command:
+    cmd: >
+      {{ docker_compose_cmd }} exec tak
+      bash -c "java -jar /opt/tak/utils/UserManager.jar usermod -A -p {{ admin_password }} {{ admin_user }}"
+    chdir: "{{ tak_server_install_path }}"
+  retries: 10
+  delay: 5
+  until: result.rc == 0
+  register: result
+  changed_when: true
+
+- name: TAK | Attach admin cert
+  ansible.builtin.command:
+    cmd: >
+      {{ docker_compose_cmd }} exec tak
+      bash -c "java -jar utils/UserManager.jar certmod -A certs/files/{{ admin_user }}.pem"
+    chdir: "{{ tak_server_install_path }}"
+  changed_when: true
+
+- name: TAK | Upgrade schema
+  ansible.builtin.command:
+    cmd: >
+      {{ docker_compose_cmd }} exec tak
+      bash -c "java -jar /opt/tak/db-utils/SchemaManager.jar upgrade"
+    chdir: "{{ tak_server_install_path }}"
+  changed_when: true
+
+- name: TAK | Copy admin p12 locally
+  # absolute src: the legacy relative path resolves against the remote home
+  # directory, never the install path (the payload lives under
+  # tak_server_install_path/tak) — the task could not have worked as written
+  ansible.builtin.fetch:
+    src: "{{ tak_server_install_path }}/tak/certs/files/{{ admin_user }}.p12"
+    dest: ./{{ admin_user }}.p12
+    flat: true
+
+- name: TAK | Show credentials
+  ansible.builtin.debug:
+    msg: |
+      TAK URL: https://{{ tak_ip }}:8443
+      Admin user: {{ admin_user }}
+      Admin password: {{ admin_password }}
+      PostgreSQL password: {{ pg_password }}

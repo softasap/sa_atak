@@ -1,0 +1,47 @@
+---
+- hosts: www
+  gather_facts: false
+
+  vars:
+    - root_dir: "{{ playbook_dir }}"
+    - shared_dir: "{{ playbook_dir }}/../shared"
+
+
+  pre_tasks:
+    - debug: msg="Pre tasks section"
+
+    - name: ANSIBLE PYTHON | install python fallback if needed
+      ansible.builtin.raw: test -e /usr/bin/python || test -e /usr/bin/python3 || (apt -qqy update && apt install -qy python3-minimal)
+      become: true
+
+    - name: UNPRIVILEGED USERS | Get acl dependency (ansible unprivileged user operations magic)
+      ansible.builtin.apt:
+        pkg: "acl"
+      become: true
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    - name: Check for common pretasks
+      ansible.builtin.local_action:
+        module: ansible.builtin.stat
+        path: "{{ shared_dir }}/common_pretasks.yml"
+      register: common_pretasks_exists
+      tags: always
+
+    - name: Include common pretasks
+      ansible.builtin.include_tasks: "{{ shared_dir }}/common_pretasks.yml"
+      when: common_pretasks_exists.stat.exists
+      tags: always
+
+
+  roles:
+
+    - {
+      role: "sa_atak"
+      }
+
+
+  tasks:
+
+    - debug: msg="Tasks section"
