@@ -1,0 +1,5 @@
+---
+# Dependencies for the standalone box play (init_galaxy.sh installs them
+# into ./roles).
+- src: softasap.sa_atak
+  name: sa_atak
